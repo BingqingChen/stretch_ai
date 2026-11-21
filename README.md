@@ -136,6 +136,7 @@ Check out additional documentation for ways to use Stretch AI:
 - [Learning from Demonstration](docs/learning_from_demonstration.md)  -- How to train and evaluate policies with LfD
 - [Open-Vocabulary Mobile Manipulation](docs/ovmm.md) -- Experimental code which can handle more complex language commands
 - [Apps](docs/apps.md) -- List of many different apps that you can run
+- [Hardware Runbook](docs/hardware_runbook.md) -- Running the LLM agent on a real robot with a remote GPU computer and a self-hosted LLM, plus troubleshooting
 - [Simple API](docs/simple_api.md) -- How to use the simple API to control the robot over wireless
 
 ## Development
