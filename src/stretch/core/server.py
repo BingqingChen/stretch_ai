@@ -7,11 +7,12 @@
 # Some code may be adapted from other open-source works with their respective licenses. Original
 # license information maybe found below, if so.
 
+import os
 import threading
 import time
 import timeit
 from abc import ABC, abstractmethod
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -52,8 +53,22 @@ class BaseZmqServer(CommsNode, ABC):
         depth_scaling: float = 0.001,
         ee_depth_scaling: float = 0.001,
         text_to_speech_engine: str = "piper",
+        max_image_rate_hz: Optional[float] = None,
     ):
+        """
+        Args:
+            max_image_rate_hz: Cap on how often the two image streams (full observations and
+                servo images) are published, in messages per second. 0 means no cap. If None,
+                read from the STRETCH_MAX_IMAGE_RATE_HZ environment variable (default 0). Use a
+                cap when the client is on a slow link, e.g. across the internet, so frames do not
+                queue up and arrive seconds late.
+        """
         self.verbose = verbose
+        if max_image_rate_hz is None:
+            max_image_rate_hz = float(os.environ.get("STRETCH_MAX_IMAGE_RATE_HZ", "0") or 0)
+        self.max_image_rate_hz = max(0.0, max_image_rate_hz)
+        if self.max_image_rate_hz > 0:
+            logger.info(f"Capping image streams at {self.max_image_rate_hz} messages per second")
         self.context = zmq.Context()
         self.image_scaling = image_scaling
         self.ee_image_scaling = ee_image_scaling
@@ -115,6 +130,18 @@ class BaseZmqServer(CommsNode, ABC):
             interpolation=cv2.INTER_NEAREST,
         )
         return color_image, depth_image
+
+    def _wait_for_image_slot(self, last_sent: float) -> None:
+        """Sleep until the next image message is allowed under max_image_rate_hz.
+
+        The slot is measured from when the previous message started being built, and waiting
+        happens before the next one is built, so the frame that goes out is fresh.
+        """
+        if self.max_image_rate_hz <= 0:
+            return
+        remaining = last_sent + 1.0 / self.max_image_rate_hz - timeit.default_timer()
+        if remaining > 0:
+            time.sleep(remaining)
 
     def start(self):
         """Starts both threads spinning separately for efficiency."""
@@ -192,7 +219,10 @@ class BaseZmqServer(CommsNode, ABC):
         steps: int = 0
         t0 = timeit.default_timer()
         print("Starting to send full state")
+        last_sent = 0.0
         while self.is_running():
+            self._wait_for_image_slot(last_sent)
+            last_sent = timeit.default_timer()
             data = self.get_full_observation_message()
 
             # Skip if no data - could not access camera yet
@@ -297,7 +327,10 @@ class BaseZmqServer(CommsNode, ABC):
         steps: int = 0
         t0 = timeit.default_timer()
 
+        last_sent = 0.0
         while not self._done:
+            self._wait_for_image_slot(last_sent)
+            last_sent = timeit.default_timer()
             message = self.get_servo_message()
 
             # Skip if no message - could not access camera yet
