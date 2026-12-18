@@ -139,6 +139,128 @@ Check out additional documentation for ways to use Stretch AI:
 - [Hardware Runbook](docs/hardware_runbook.md) -- Running the LLM agent on a real robot with a remote GPU computer and a self-hosted LLM, plus troubleshooting
 - [Simple API](docs/simple_api.md) -- How to use the simple API to control the robot over wireless
 
+## Lab Setup: Running the Robot Stack on `friday`
+
+In our lab, all robot work runs from **`friday`**: the GPU client (`ai_pickup`, perception, mapping, planning) and any SSH sessions. **`boba` is not used as a login machine any more.** We only call the LLM it serves over HTTP.
+
+| Machine | LAN address | Role |
+|---|---|---|
+| `friday` | `10.1.10.77` | GPU computer: runs the Stretch AI client. SSH here. |
+| Stretch RE2 (`stretch-re2-2064`) | `10.1.10.202` | Robot: runs the ROS 2 bridge server (ports 4401–4404). |
+| `boba` | `10.1.10.12` | LLM server only (vLLM, model `qwen4`, HTTPS on port 443). Do not SSH here. |
+
+### SSH to `friday`
+
+From any machine on the lab network, including the robot, connect directly. No jump host is needed:
+
+```bash
+ssh <user>@10.1.10.77
+```
+
+To shorten this to `ssh friday`, add the following to `~/.ssh/config` on your machine:
+
+```
+Host friday
+    HostName 10.1.10.77
+    User <user>
+```
+
+On a new machine, copy your key once with `ssh-copy-id friday`. From outside the lab network, use your own remote-access SSH entry for `friday`; public endpoints are deliberately not listed here.
+
+### Environment on `friday`
+
+The `stretch_ai` conda env (Python 3.10) lives in `~/miniforge3`. It was built with the no-sudo steps in [section 3 of the hardware runbook](docs/hardware_runbook.md#3-gpu-computer-one-time-install-no-sudo), pinned to a known-good package set: torch 2.14.1 (CUDA 13.0, supports the RTX 5090), transformers 5.20.2, ultralytics 8.3.161, rerun-sdk 0.18.0. Activate it with:
+
+```bash
+source ~/miniforge3/etc/profile.d/conda.sh && conda activate stretch_ai
+cd ~/stretch_ai/src
+```
+
+Keep the LLM key in `~/stretch_ai/.env` as `VLLM_API_KEY=...`, readable only by you (`chmod 600`). Git ignores `.env`.
+
+`friday` has one RTX 5090 (32 GB). The client uses about 6–8 GB. Check `nvidia-smi` before a run, because other people's jobs can take the GPU.
+
+### Using `boba`'s LLM from `friday`
+
+`boba` serves its vLLM model (`qwen4`) over HTTPS behind the lab's public address, with a Let's Encrypt certificate for `<llm-host>`. The hostname is kept out of this public README; ask a lab member for it. Requests need the API key.
+
+**Inside the lab network**, the router does not loop traffic for its own public address back in, so connections to `<llm-host>` time out. Map the name to `boba`'s LAN address instead, once per machine (needs sudo). `friday` already has this entry:
+
+```bash
+echo "10.1.10.12 <llm-host>" | sudo tee -a /etc/hosts
+```
+
+The certificate still matches, because the hostname is unchanged. Outside the lab network, no mapping is needed. A plain `https://10.1.10.12` does **not** work: the HTTPS front end chooses its certificate by hostname and drops connections that don't send one.
+
+Load the key and point the OpenAI client at the endpoint:
+
+```bash
+set -a; source ~/stretch_ai/.env; set +a
+export OPENAI_BASE_URL=https://<llm-host>/v1
+export OPENAI_API_KEY=$VLLM_API_KEY
+curl https://<llm-host>/v1/models -H "Authorization: Bearer $OPENAI_API_KEY"   # should list qwen4
+```
+
+### Robot bring-up
+
+On the robot (`ssh <user>@10.1.10.202`), as described in [sections 1–2 of the hardware runbook](docs/hardware_runbook.md):
+
+1. **Battery and runstop.** Charge the robot and release the runstop: the lit button on the head, held for about 2 s. The runbook has a one-line battery check.
+2. **Home** after every power-up: `stretch_robot_home.py`. This moves the lift, arm, wrist and gripper, so make sure the lift clamp is off and the area is clear. Without homing, the bridge server exits with `Robot is not homed`.
+3. **Start the bridge server** with the runbook's `docker run -d --name stretch_ai_server ...` command for robots without a D405. It takes 30–60 s before ports 4401–4404 start streaming.
+4. **Stop it after every session or aborted run:** `docker rm -f stretch_ai_server`. The robot's `goto_controller` keeps driving to its last goal after a client dies. To restart, remove and re-create the whole container. Don't kill only the server node inside it.
+
+On the lab LAN the robot's full image stream (about 40 Mbit/s) reaches `friday` with about 10 ms of lag. If the client is ever on a slow link, such as across the internet, add `-e STRETCH_MAX_IMAGE_RATE_HZ=4` to the `docker run` command. This caps both image streams at 4 frames/s (about 11 Mbit/s), so frames don't queue up and arrive seconds late.
+
+### Rerun visualizer
+
+The client logs to a Rerun viewer on `friday`. `friday` has no display, so run Rerun's web viewer there once per boot and leave it running. It keeps logged data in memory, up to the 4 GB limit, so you can connect after a run and still see it:
+
+```bash
+# on friday, in the stretch_ai env
+nohup rerun --web-viewer --bind 127.0.0.1 --port 9876 \
+      --web-viewer-port 9091 --ws-server-port 9878 --server-memory-limit 4GB \
+      > ~/rerun_viewer.log 2>&1 &
+```
+
+To view it from your laptop, forward the two web ports:
+
+```bash
+ssh -N -L 9091:localhost:9091 -L 9878:localhost:9878 friday
+```
+
+then open:
+
+```
+http://localhost:9091/?url=ws://localhost:9878&renderer=webgl
+```
+
+* **Use the full URL.** Without `?url=ws://...`, the viewer has no data source and stays on "loading". Without `&renderer=webgl`, newer Chrome fails with a WebGPU `maxInterStageShaderComponents` error.
+* **VS Code port forwarding works too**, but its "Open in Browser" drops the query string. Also check the PORTS tab: if 9091 or 9878 was taken on your laptop, VS Code picks another local port, and the URL must use those ports.
+* Restart the viewer to clear old runs, or use the viewer's own controls.
+
+### Smoke test without moving the base
+
+`stretch.app.look_around` exercises the whole pipeline while the base stays still, which is useful when the robot is tethered. It sweeps the head, runs detection and SigLIP features on every view, builds the 3D map, logs to Rerun, and prints the objects it found and how far the base moved (should be 0). With `--llm` it also prints an LLM plan without executing it:
+
+```bash
+python -m stretch.app.look_around --robot_ip 10.1.10.202 --llm --llm_model qwen4
+```
+
+A typical run takes about 35 s per sweep and finds around 95 objects in the lab. The first run on a new machine also downloads YOLOE and SigLIP, a few GB.
+
+### Running the agent
+
+```bash
+python -m stretch.app.ai_pickup --robot_ip 10.1.10.202 --use_llm --llm openai \
+    --llm_model qwen4 --match_method class --open_loop
+```
+
+* `--open_loop` is required: this RE2 has no gripper camera.
+* `--match_method class` avoids grabbing lookalikes, such as a cabinet for a chair.
+* The map only covers about 2 m (`max_depth: 2.0`). For farther targets, say "Explore for 3 steps, then find X".
+* While the robot is tethered by a cable, keep motion short with `--radius 1.5`, or stick to the smoke test above.
+
 ## Development
 
 Clone this repo on your Stretch and PC, and install it locally using pip with the "editable" flag:
