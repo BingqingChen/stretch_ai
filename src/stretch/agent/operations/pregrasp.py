@@ -20,7 +20,9 @@ class PreGraspObjectOperation(ManagedOperation):
     plan = None
     show_object_in_voxel_grid: bool = False
     use_pitch_from_vertical: bool = True
-    grasp_distance_threshold: float = 0.8
+    # Furthest object center, from the base center, that we try to grasp without driving closer.
+    # The arm puts the grasp center at most 0.85 m out; the rest allows for the object's own size.
+    grasp_distance_threshold: float = 0.9
 
     def can_start(self):
         """Can only move to an object if it's been picked out and is reachable."""
@@ -33,10 +35,12 @@ class PreGraspObjectOperation(ManagedOperation):
 
         start = self.robot.get_base_pose()
         if not self.navigation_space.is_valid(start):
-            self.error(
-                f"{self.name}: [ERROR]: Robot is in an invalid configuration. It is probably too close to geometry, or localization has failed."
+            # The base is already where navigation put it, and this step only moves the arm, so
+            # warn and carry on instead of stopping. This used to drop into the debugger, which
+            # froze unattended runs.
+            self.warn(
+                f"{self.name}: Robot is in an invalid configuration. It is probably too close to geometry, or localization has failed."
             )
-            breakpoint()
 
         # Get the center of the object point cloud so that we can look at it
         object_xyz = self.agent.current_object.point_cloud.mean(axis=0)

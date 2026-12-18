@@ -69,6 +69,11 @@ filters:
   use_derivative_filter: False
   derivative_filter_threshold: 0.1
 
+# Closed-loop grasping with the gripper camera: how to fix vertical misalignment.
+# "pitch" tilts the wrist (Stretch 3). "lift" moves the lift and keeps the wrist level,
+# for wrists without pitch, such as a Stretch 2 with an add-on D405.
+grasp_vertical_alignment: "pitch"
+
 # Motion convergence parameters
 # These are to make sure the robot is not doing anything weird
 motion:

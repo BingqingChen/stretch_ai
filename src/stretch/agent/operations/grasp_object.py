@@ -20,7 +20,7 @@ import random
 import time
 import timeit
 from datetime import datetime
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -101,6 +101,21 @@ class GraspObjectOperation(ManagedOperation):
     lift_arm_ratio: float = 0.05
     base_x_step: float = 0.1
     wrist_pitch_step: float = 0.15
+
+    # How to correct vertical misalignment while servoing:
+    #  - "pitch": tilt the wrist (Stretch 3 dex wrist; the default).
+    #  - "lift": move the lift and keep the wrist level, for wrists without pitch (e.g. a Stretch 2
+    #    with an add-on gripper camera). Set with the `grasp_vertical_alignment` parameter.
+    vertical_alignment: str = "pitch"
+    lift_step: float = 0.03
+
+    # Used only in "lift" mode, measured for a D405 mounted above a Stretch 2 gripper
+    camera_tilt: float = 0.642  # downward tilt of the camera (radians)
+    camera_sight_angle: float = 0.815  # downward angle of the view through the target pixel
+    fingertip_depth: float = 0.13  # depth of the fingertips in the camera (meters)
+    object_half_depth: float = 0.03  # from the visible surface to the middle of the object
+    max_arm_extension: float = 0.5
+    holding_depth: float = 0.11  # a held object is nearer than this; the fingertips are at 0.13
     # ------------------------
 
     # Tracked object features for making sure we are grabbing the right thing
@@ -124,6 +139,10 @@ class GraspObjectOperation(ManagedOperation):
     open_loop_z_offset: float = -0.1
     open_loop_x_offset: float = -0.1
     max_failed_attempts: int = 10
+
+    # Ignore detections larger than this (meters, square root of the visible area)
+    max_target_size: float = 0.25
+    _last_target_center: Optional[Tuple[float, float]] = None
     max_random_motions: int = 10
 
     # Timing issues
@@ -251,6 +270,18 @@ class GraspObjectOperation(ManagedOperation):
 
         return median_depth
 
+    def _target_class_names(self) -> List[str]:
+        """Names to give the detector for the target: the full description and its head noun.
+
+        The detector can miss a described object ("red apple") that it finds by its plain name
+        ("apple").
+        """
+        names = [self.target_object]
+        words = self.target_object.replace("_", " ").split()
+        if len(words) > 1:
+            names.append(words[-1])
+        return names
+
     def get_class_mask(self, servo: Observations) -> np.ndarray:
         """Get the mask for the class of the object we are trying to grasp. Multiple options might be acceptable.
 
@@ -267,15 +298,15 @@ class GraspObjectOperation(ManagedOperation):
         if self.match_method == "class":
 
             # Get the target class
-            target_class = self.target_object
+            target_classes = self._target_class_names()
 
             if self.verbose:
-                print("[GRASP OBJECT] Detecting objects of class", target_class)
+                print("[GRASP OBJECT] Detecting objects of class", target_classes)
 
             # Now find the mask with that class
             for iid in np.unique(servo.semantic):
                 name = self.agent.semantic_sensor.get_class_name_for_id(iid)
-                if name is not None and target_class in name:
+                if name is not None and any(target in name for target in target_classes):
                     mask = np.bitwise_or(mask, servo.semantic == iid)
         elif self.match_method == "feature":
             if self.target_object is None:
@@ -382,41 +413,43 @@ class GraspObjectOperation(ManagedOperation):
         Returns:
             Optional[np.ndarray]: Target mask to move to
         """
-        # Find the best masks
         class_mask = self.get_class_mask(servo)
         instance_mask = servo.instance
         if servo.ee_xyz is None:
             servo.compute_ee_xyz()
 
+        # The detector can give the target's name to its surroundings too, such as the seat under
+        # an apple. Keep only graspable-sized pieces, and follow the one closest to the last target
+        # position, or to the image center to begin with.
+        ref_x, ref_y = self._last_target_center or center
         target_mask = None
-        target_mask_pts = float("-inf")
-        maximum_overlap_mask = None
-        maximum_overlap_pts = float("-inf")
-        center_x, center_y = center
+        best_distance = float("inf")
+        for iid in np.unique(instance_mask[class_mask]):
+            if iid < 0:
+                continue
+            mask = np.bitwise_and(instance_mask == iid, class_mask)
+            if mask.sum() < self.min_points_to_approach or not self._is_graspable_size(servo, mask):
+                continue
+            ys, xs = np.nonzero(mask)
+            distance = float(np.hypot(xs.mean() - ref_x, ys.mean() - ref_y))
+            if distance < best_distance:
+                target_mask, best_distance = mask, distance
+                target_center = (float(xs.mean()), float(ys.mean()))
 
-        # Loop over all detected instances -- finding the one that matches our target object
-        for iid in np.unique(instance_mask):
-            current_instance_mask = instance_mask == iid
+        if target_mask is None:
+            return np.zeros_like(class_mask)
+        self._last_target_center = target_center
+        return target_mask
 
-            # If we are centered on the mask and it's the right class, just go for it
-            if class_mask[center_y, center_x] > 0 and current_instance_mask[center_y, center_x] > 0:
-                # This is the correct one - it's centered and the right class. Just go there.
-                print("!!! CENTERED ON THE RIGHT OBJECT !!!")
-                return current_instance_mask
-
-            # Simply find the mask with the most points
-            mask = np.bitwise_and(current_instance_mask, class_mask)
-            num_pts = sum(mask.flatten())
-            if num_pts > target_mask_pts:
-                target_mask = mask
-                target_mask_pts = num_pts
-
-        if maximum_overlap_pts > self.min_points_to_approach:
-            return maximum_overlap_mask
-        if target_mask is not None:
-            return target_mask
-        else:
-            return None
+    def _is_graspable_size(self, servo: Observations, mask: np.ndarray) -> bool:
+        """Estimate an object's physical size from its mask area and depth, and check it."""
+        depth = servo.ee_depth[mask]
+        depth = depth[depth > 0.05]
+        if len(depth) == 0:
+            # Too close for a depth reading; we can't tell, so don't reject it
+            return True
+        size = np.sqrt(mask.sum()) * float(np.median(depth)) / float(servo.ee_camera_K[0, 0])
+        return size < self.max_target_size
 
     def sayable_target_object(self) -> str:
         """Get the target object in a sayable format.
@@ -444,7 +477,11 @@ class GraspObjectOperation(ManagedOperation):
         if not self.open_loop or distance is not None:
             # Now compute what to do
             base_x = joint_state[HelloStretchIdx.BASE_X]
-            wrist_pitch = joint_state[HelloStretchIdx.WRIST_PITCH]
+            wrist_pitch = (
+                0.0
+                if self.vertical_alignment == "lift"
+                else joint_state[HelloStretchIdx.WRIST_PITCH]
+            )
             arm = joint_state[HelloStretchIdx.ARM]
             lift = joint_state[HelloStretchIdx.LIFT]
 
@@ -491,7 +528,60 @@ class GraspObjectOperation(ManagedOperation):
         lifted_joint_state = joint_state.copy()
         lifted_joint_state[HelloStretchIdx.LIFT] += 0.3
         self.robot.arm_to(lifted_joint_state, head=constants.look_at_ee, blocking=True)
+
+        if self.vertical_alignment == "lift":
+            holding = self._is_holding_object()
+            self.info(f"Holding something: {holding}")
+            return holding
         return True
+
+    def _is_holding_object(self) -> bool:
+        """Check with the gripper camera whether something is between the fingertips.
+
+        The gripper position can't tell: the flexible fingers bend around an object, so the motor
+        closes about as far as it does when empty. A held object instead fills the view between the
+        fingertips at close range. When empty, the camera sees the fingertips or the background.
+        """
+        servo = self.robot.get_servo_observation()
+        height, width = servo.ee_depth.shape[:2]
+        y, x = height * 13 // 20, width // 2
+        region = servo.ee_depth[y - 15 : y + 15, x - 15 : x + 15]
+        # A depth of 0 means there is no reading, which happens when the object is very close
+        near = region < self.holding_depth
+        self.info(f"Near depth between the fingertips: {near.mean():.0%} of the view")
+        return bool(near.mean() > 0.5)
+
+    def _close_in_on_object(self, surface_depth: float) -> None:
+        """Make the last move that puts the object between the fingertips.
+
+        For the add-on D405 above the gripper. The fingertips are a fixed distance along the
+        camera's view, so move forward and down along the line of sight by what is left.
+
+        Args:
+            surface_depth: depth of the object's visible surface in the gripper camera (meters)
+        """
+        remaining = surface_depth + self.object_half_depth - self.fingertip_depth
+        if remaining <= 0:
+            return
+        # Depth is along the optical axis; the line of sight to the target pixel is a bit steeper
+        along_sight = remaining / np.cos(self.camera_sight_angle - self.camera_tilt)
+        joint_state = self.robot.get_joint_positions()
+        arm = joint_state[HelloStretchIdx.ARM] + along_sight * np.cos(self.camera_sight_angle)
+        arm = min(arm, self.max_arm_extension)
+        lift = joint_state[HelloStretchIdx.LIFT] - along_sight * np.sin(self.camera_sight_angle)
+        self.info(f"Closing in: {remaining:.3f} m of depth left, to arm {arm:.3f} lift {lift:.3f}")
+        self.robot.arm_to(
+            [
+                joint_state[HelloStretchIdx.BASE_X],
+                max(lift, self.lift_min_height),
+                arm,
+                0,
+                0,
+                0,
+            ],
+            head=constants.look_at_ee,
+            blocking=True,
+        )
 
     def blue_highlight_mask(self, img):
         """Get a binary mask for the blue highlights in the image."""
@@ -527,12 +617,21 @@ class GraspObjectOperation(ManagedOperation):
         success = False
         prev_lift = float("Inf")
 
+        if self.parameters is not None:
+            self.vertical_alignment = self.parameters.get(
+                "grasp_vertical_alignment", self.vertical_alignment
+            )
+        use_lift = self.vertical_alignment == "lift"
+        if use_lift:
+            self.info("Aligning vertically with the lift; keeping the wrist level.")
+
         # Track the fingertips using aruco markers
         if self.gripper_aruco_detector is None:
             self.gripper_aruco_detector = GripperArucoDetector()
 
         # Track the last object location and the number of times we've failed to grasp
         current_xyz = None
+        self._last_target_center = None
         failed_counter = 0
         not_moving_count = 0
         q_last = np.array([0.0 for _ in range(11)])  # 11 DOF, HelloStretchIdx
@@ -572,7 +671,7 @@ class GraspObjectOperation(ManagedOperation):
             if not self.open_loop:
                 # Now compute what to do
                 base_x = joint_state[HelloStretchIdx.BASE_X]
-                wrist_pitch = joint_state[HelloStretchIdx.WRIST_PITCH]
+                wrist_pitch = 0.0 if use_lift else joint_state[HelloStretchIdx.WRIST_PITCH]
                 arm = joint_state[HelloStretchIdx.ARM]
                 lift = joint_state[HelloStretchIdx.LIFT]
 
@@ -593,7 +692,7 @@ class GraspObjectOperation(ManagedOperation):
             # Run semantic segmentation on it
             if self.match_method == "class":
                 # This means that we are just using an open-vocabulary object detector to find the object so we need to update the vocabulary.
-                self.agent.semantic_sensor.update_vocabulary_list([self.target_object], 1)
+                self.agent.semantic_sensor.update_vocabulary_list(self._target_class_names(), 1)
                 self.agent.semantic_sensor.set_vocabulary(1)
             servo = self.agent.semantic_sensor.predict(servo, ee=True)
             latest_mask = self.get_target_mask(servo, center=(center_x, center_y))
@@ -713,6 +812,10 @@ class GraspObjectOperation(ManagedOperation):
 
             # check not moving threshold
             if not_moving_count > max_not_moving_count:
+                if use_lift and not 1e-8 < center_depth < self.median_distance_when_grasping:
+                    self.error(f"Stopped moving too far from the object: {center_depth} m.")
+                    success = False
+                    break
                 self.info("Not moving; try to grasp.")
                 success = self._grasp()
                 break
@@ -743,7 +846,8 @@ class GraspObjectOperation(ManagedOperation):
             # TODO: add deadband bubble around this?
 
             # Are we aligned to the object
-            aligned = np.abs(dx) < self.align_x_threshold and np.abs(dy) < self.align_y_threshold
+            # (inclusive, as the corrections below only start beyond the thresholds)
+            aligned = np.abs(dx) <= self.align_x_threshold and np.abs(dy) <= self.align_y_threshold
 
             print()
             print("----- STEP VISUAL SERVOING -----")
@@ -761,8 +865,9 @@ class GraspObjectOperation(ManagedOperation):
             print("Center in mask?", center_in_mask)
             print("Aligned?", aligned)
 
-            # Fix lift to only go down
-            lift = min(lift, prev_lift)
+            # Fix lift to only go down (with pitch alignment; the lift does the aligning otherwise)
+            if not use_lift:
+                lift = min(lift, prev_lift)
 
             # If we are aligned, try to grasp
             if aligned or center_in_mask:
@@ -778,6 +883,8 @@ class GraspObjectOperation(ManagedOperation):
                         success = self._grasp(distance=prev_center_depth)
                     else:
                         self.info("Aligned and close enough to grasp.")
+                        if use_lift:
+                            self._close_in_on_object(center_depth)
                         success = self._grasp()
 
                     # Added debugging code to make sure that we are seeing the right object
@@ -801,6 +908,8 @@ class GraspObjectOperation(ManagedOperation):
 
                 arm += arm_component
                 lift += lift_component
+                if use_lift:
+                    arm = min(arm, self.max_arm_extension)
 
             # Add these to do some really hacky proportionate control
             # Add some random noise to avoid the robot getting stuck due to detection noise
@@ -817,7 +926,14 @@ class GraspObjectOperation(ManagedOperation):
             elif dx < -1 * self.align_x_threshold:
                 base_x += self.base_x_step * px
             print("base x =", base_x)
-            if dy > self.align_y_threshold:
+            if use_lift:
+                # Object below the target point in the image -> lower the gripper, and vice versa
+                if dy > self.align_y_threshold:
+                    lift -= self.lift_step * py
+                elif dy < -1 * self.align_y_threshold:
+                    lift += self.lift_step * py
+                lift = float(np.clip(lift, self.lift_min_height, self.lift_max_height))
+            elif dy > self.align_y_threshold:
                 # Move in y - this means move the wrist
                 wrist_pitch += -self.wrist_pitch_step * py
             elif dy < -1 * self.align_y_threshold:
@@ -962,7 +1078,14 @@ class GraspObjectOperation(ManagedOperation):
 
         if self.servo_to_grasp:
             # If we try to servo, then do this
-            self._success = self.visual_servo_to_object(self.agent.current_object)
+            # Servoing narrows the detector to the target. Restore the full vocabulary afterwards:
+            # the class ids stored in the map only have names in the original one.
+            vocabulary_id = self.agent.semantic_sensor.current_vocabulary_id
+            try:
+                self._success = self.visual_servo_to_object(self.agent.current_object)
+            finally:
+                if vocabulary_id is not None:
+                    self.agent.semantic_sensor.set_vocabulary(vocabulary_id)
 
         # clear observations
         if self.reset_observation:

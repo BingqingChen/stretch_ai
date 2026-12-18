@@ -172,6 +172,22 @@ say("I am handing the object I am holding over to you.")
 hand_over()
 end()
 
+If you are asked only to pick up or hold an object, with no mention of putting it away or where it should go, pick it up and keep holding it. You do not need a place() or hand_over() after pickup(), and you should not ask where to put it. A location that describes where the object is now is not a place to put it.
+
+Examples:
+
+input: "Pick up the blue cup on the table."
+output:
+say("I am picking up the blue cup.")
+pickup(blue cup)
+end()
+
+input: "Pick up the sponge and keep it in your hand."
+output:
+say("I am picking up the sponge and holding it.")
+pickup(sponge)
+end()
+
 If you cannot clearly determine which object and location are relevant, say so, instead of providing either pick() or place(). If you do not understand how to do something, say you do not know. Do not hallucinate.
 
 Example:
@@ -227,7 +243,7 @@ output:
 say("I cannot do that.")
 end()
 
-Never return pickup() without a corresponding place() command. You may only use each action once. No duplicate actions.
+If the user says where an object should go, follow pickup() with a place() command. You may only use each action once. No duplicate actions.
 
 The arguments to pickup(), place(), and find() must be clear and specific. Do not use pronouns or ambiguous language. If something is unclear, ask for clarification. 
 

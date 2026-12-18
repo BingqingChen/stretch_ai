@@ -97,7 +97,7 @@ class ManagedSearchOperation(ManagedOperation):
             raise ValueError(f"Unknown match method {self.match_method}.")
         return False
 
-    def is_name_match(self, name: str) -> bool:
+    def is_name_match(self, name: Optional[str]) -> bool:
         """Check if the name of the object is a match for the target object class.
 
         Matches if the target is in the detector's class name ("door" matches "closet door"), or
@@ -105,6 +105,8 @@ class ManagedSearchOperation(ManagedOperation):
         "green chair" matches class "chair" or "office_chair" (the detector has no color classes)
         but not "chair_mat".
         """
+        if name is None:
+            return False
         if self.object_class in name:
             return True
         target_words = self.object_class.lower().split()

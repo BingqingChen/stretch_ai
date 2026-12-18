@@ -9,6 +9,8 @@
 # Some code may be adapted from other open-source works with their respective licenses. Original
 # license information maybe found below, if so.
 
+from typing import Optional
+
 import click
 
 # import stretch.utils.logger as logger
@@ -119,6 +121,21 @@ logger = Logger(__name__)
 )
 @click.option("--open_loop", "--open-loop", is_flag=True, help="Use open loop grasping")
 @click.option(
+    "--no_rotate",
+    "--no-rotate",
+    is_flag=True,
+    help="Don't spin in place at the start of tasks; pickup and find pan the head to scan instead.",
+)
+@click.option(
+    "--grasp_vertical_alignment",
+    "--grasp-vertical-alignment",
+    type=click.Choice(["pitch", "lift"]),
+    default=None,
+    help="For closed-loop grasping: fix vertical misalignment with the wrist pitch (Stretch 3) or "
+    "the lift (wrists without pitch, e.g. a Stretch 2 with an add-on D405). Overrides the "
+    "parameter file.",
+)
+@click.option(
     "--debug_llm",
     "--debug-llm",
     is_flag=True,
@@ -140,6 +157,8 @@ def main(
     use_llm: bool = False,
     use_voice: bool = False,
     open_loop: bool = False,
+    grasp_vertical_alignment: Optional[str] = None,
+    no_rotate: bool = False,
     debug_llm: bool = False,
     realtime: bool = False,
     radius: float = 3.0,
@@ -148,6 +167,8 @@ def main(
     """Set up the robot, create a task plan, and execute it."""
     # Create robot
     parameters = get_parameters(parameter_file)
+    if grasp_vertical_alignment is not None:
+        parameters["grasp_vertical_alignment"] = grasp_vertical_alignment
     robot = HomeRobotZmqClient(
         robot_ip=robot_ip,
         use_remote_computer=(not local),
@@ -195,6 +216,7 @@ def main(
         available_actions=prompt.get_available_actions(),
         match_method=match_method,
         open_loop=open_loop,
+        rotate_in_place=not no_rotate,
         dry_run=False,
     )
 

@@ -42,6 +42,7 @@ class PickupExecutor:
         dry_run: bool = False,
         available_actions: List[str] = None,
         discord_bot=None,
+        rotate_in_place: bool = True,
     ) -> None:
         """Initialize the executor.
 
@@ -49,6 +50,9 @@ class PickupExecutor:
             robot: The robot client.
             agent: The robot agent.
             dry_run: If true, don't actually execute the commands.
+            rotate_in_place: Start pickup/place/find tasks with a full spin in place to scan
+                the area. When disabled, pickup and find tasks pan the head to scan instead, so
+                the base does not turn just to look around.
             available_actions: A list of available actions.
         """
         self.robot = robot
@@ -65,11 +69,19 @@ class PickupExecutor:
             raise TypeError(f"Expected RobotAgent, got {type(self.agent)}")
 
         self.dry_run = dry_run
+        self.rotate_in_place = rotate_in_place
         self.emote_task = EmoteTask(self.agent)
 
         # Configuration
         self._match_method = match_method
         self._open_loop = open_loop
+
+    def _scan_with_head(self) -> None:
+        """Map the surroundings by panning the head, if tasks don't start with a spin in place."""
+        if self.rotate_in_place:
+            return
+        self.robot.switch_to_navigation_mode()
+        self.agent.update(move_head=True)
 
     def _pickup(self, target_object: str, target_receptacle: str) -> None:
         """Create a task to pick up the object and execute it.
@@ -94,13 +106,16 @@ class PickupExecutor:
                 matching=self._match_method,
                 use_visual_servoing_for_grasp=not self._open_loop,
             )
-            task = pickup_task.get_task(add_rotate=True, mode=self._pickup_task_mode)
+            task = pickup_task.get_task(
+                add_rotate=self.rotate_in_place, mode=self._pickup_task_mode
+            )
         except Exception as e:
             print(f"Error creating task: {e}")
             self.robot.stop()
             raise e
 
         # Execute the task
+        self._scan_with_head()
         task.run()
 
     def _take_picture(self, channel=None) -> None:
@@ -150,13 +165,14 @@ class PickupExecutor:
                 matching=self._match_method,
                 use_visual_servoing_for_grasp=not self._open_loop,
             )
-            task = pickup_task.get_task(add_rotate=True)
+            task = pickup_task.get_task(add_rotate=self.rotate_in_place)
         except Exception as e:
             print(f"Error creating task: {e}")
             self.robot.stop()
             raise e
 
         # Execute the task
+        self._scan_with_head()
         task.run()
 
     def _place(self, target_receptacle: str) -> None:
@@ -174,7 +190,7 @@ class PickupExecutor:
                 target_receptacle=target_receptacle,
                 matching=self._match_method,
             )
-            task = place_task.get_task(add_rotate=True)
+            task = place_task.get_task(add_rotate=self.rotate_in_place)
         except Exception as e:
             print(f"Error creating task: {e}")
             self.robot.stop()
@@ -199,13 +215,14 @@ class PickupExecutor:
                 target_object=target_object,
                 matching=self._match_method,
             )
-            task = find_task.get_task(add_rotate=True)
+            task = find_task.get_task(add_rotate=self.rotate_in_place)
         except Exception as e:
             print(f"Error creating task: {e}")
             self.robot.stop()
             raise e
 
         # Execute the task
+        self._scan_with_head()
         task.run()
 
     def _hand_over(self) -> None:

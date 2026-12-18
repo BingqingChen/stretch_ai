@@ -13,6 +13,7 @@ import math
 import numpy as np
 
 from stretch.agent.base import ManagedOperation
+from stretch.agent.operations.pregrasp import PreGraspObjectOperation
 
 
 class NavigateToObjectOperation(ManagedOperation):
@@ -32,6 +33,21 @@ class NavigateToObjectOperation(ManagedOperation):
         else:
             return self.agent.current_object
 
+    def _close_enough_to_skip_driving(self) -> bool:
+        """Whether to only turn toward the target instead of driving to it.
+
+        When manipulating an object, use the same center distance check as
+        PreGraspObjectOperation. within_reach_of() accepts any point of the object, so it can
+        disagree with pregrasp and make the task loop, and its radius is shorter than the arm's
+        reach, which causes needless driving.
+        """
+        target = self.get_target()
+        if not self.for_manipulation or self.to_receptacle:
+            return self.agent.within_reach_of(target)
+        center = target.point_cloud.mean(axis=0)[:2].cpu().numpy()
+        dist = np.linalg.norm(center - self.robot.get_base_pose()[:2])
+        return dist <= PreGraspObjectOperation.grasp_distance_threshold
+
     def can_start(self):
         print(
             f"{self.name}: check to see if object is reachable (receptacle={self.to_receptacle})."
@@ -47,8 +63,10 @@ class NavigateToObjectOperation(ManagedOperation):
                 "Robot is in an invalid configuration. It is probably too close to geometry, or localization has failed."
             )
 
-        if self.agent.within_reach_of(self.get_target()):
+        if self._close_enough_to_skip_driving():
             self.cheer("Already within reach of object!")
+            # run() only turns toward the target in this case, so no motion plan is needed.
+            return True
 
         # Motion plan to the object
         if self.for_manipulation:
@@ -75,7 +93,7 @@ class NavigateToObjectOperation(ManagedOperation):
         self.intro("executing motion plan to the object.")
         self.robot.move_to_nav_posture()
 
-        if self.agent.within_reach_of(self.get_target()):
+        if self._close_enough_to_skip_driving():
             self.warn("Already within reach of object!")
             xyz = self.get_target().get_center()
             start_xyz = self.robot.get_base_pose()[:2]
