@@ -81,18 +81,29 @@ class OpenLoopGraspObjectOperation(ManagedOperation):
         if self.match_method == "class":
 
             # Get the target class
+            target_class = None
             if self.agent.current_object is not None:
                 target_class_id = self.agent.current_object.category_id
                 target_class = self.agent.semantic_sensor.get_class_name_for_id(target_class_id)
-            else:
+            if target_class is None:
+                # Fall back to the requested object, e.g. "red apple"
                 target_class = self.target_object
+            if target_class is None:
+                raise ValueError("No target object class set for class-based grasping.")
 
             print("[GRASP OBJECT] Detecting objects of class", target_class)
+
+            # Detector labels have no attributes like color, so also match on the head noun
+            # (last word): "red apple" matches "apple".
+            target_head = target_class.lower().split()[-1]
 
             # Now find the mask with that class
             for iid in np.unique(servo.semantic):
                 name = self.agent.semantic_sensor.get_class_name_for_id(iid)
-                if name is not None and target_class in name:
+                if name is None:
+                    continue
+                name_words = name.lower().replace("_", " ").split()
+                if target_class in name or (name_words and name_words[-1] == target_head):
                     mask = np.bitwise_or(mask, servo.semantic == iid)
         elif self.match_method == "feature":
             if self.target_object is None:

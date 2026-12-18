@@ -194,6 +194,7 @@ def main(
         agent,
         available_actions=prompt.get_available_actions(),
         match_method=match_method,
+        open_loop=open_loop,
         dry_run=False,
     )
 

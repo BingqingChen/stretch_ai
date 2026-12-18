@@ -171,7 +171,7 @@ class PickupTask:
                 on_cannot_start=go_to_object,
                 retry_on_failure=False,
             )
-            grasp_object.set_target_object_class(self.agent.target_object)
+            grasp_object.set_target_object_class(self.agent.target_object or self.target_object)
             grasp_object.servo_to_grasp = True
             grasp_object.match_method = matching
         else:
@@ -183,7 +183,7 @@ class PickupTask:
                 on_cannot_start=go_to_object,
                 retry_on_failure=False,
             )
-            grasp_object.set_target_object_class(self.agent.target_object)
+            grasp_object.set_target_object_class(self.agent.target_object or self.target_object)
             grasp_object.match_method = matching
 
         place_object_on_receptacle = PlaceObjectOperation(
